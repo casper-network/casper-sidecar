@@ -1,7 +1,7 @@
 use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
-use casper_json_rpc::{Error as RpcError, Params};
+use casper_json_rpc::{ConfigLimit, Error as RpcError, Params, RequestHandlersBuilder};
 use casper_types::{BlockIdentifier, evm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     super::{NodeClient, RpcWithParams},
     get_block_by_number::{BlockResponse, get_block},
+    projected_block_cache::{ProjectedBlockCache, register_with_block_cache},
     projection::evm_hash_to_block_hash,
     types::parse_positional_params,
 };
@@ -49,6 +50,39 @@ impl From<PositionalParams> for GetBlockByHashParams {
 /// `eth_getBlockByHash`.
 pub struct GetBlockByHash;
 
+impl GetBlockByHash {
+    pub(crate) fn register_as_handler(
+        node_client: Arc<dyn NodeClient>,
+        block_cache: Arc<ProjectedBlockCache>,
+        handlers_builder: &mut RequestHandlersBuilder,
+        limit: ConfigLimit,
+    ) {
+        register_with_block_cache::<Self, _, _>(
+            node_client,
+            block_cache,
+            Self::handle,
+            handlers_builder,
+            limit,
+        );
+    }
+
+    pub(super) async fn handle(
+        node_client: Arc<dyn NodeClient>,
+        block_cache: Arc<ProjectedBlockCache>,
+        params: GetBlockByHashParams,
+    ) -> Result<Option<BlockResponse>, RpcError> {
+        get_block(
+            node_client,
+            &block_cache,
+            Some(BlockIdentifier::Hash(evm_hash_to_block_hash(
+                params.block_hash,
+            ))),
+            params.full_transactions,
+        )
+        .await
+    }
+}
+
 #[async_trait]
 impl RpcWithParams for GetBlockByHash {
     const METHOD: &'static str = "eth_getBlockByHash";
@@ -63,12 +97,10 @@ impl RpcWithParams for GetBlockByHash {
         node_client: Arc<dyn NodeClient>,
         params: GetBlockByHashParams,
     ) -> Result<Option<BlockResponse>, RpcError> {
-        get_block(
+        Self::handle(
             node_client,
-            Some(BlockIdentifier::Hash(evm_hash_to_block_hash(
-                params.block_hash,
-            ))),
-            params.full_transactions,
+            Arc::new(ProjectedBlockCache::disabled()),
+            params,
         )
         .await
     }

@@ -1,7 +1,7 @@
 use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
-use casper_json_rpc::{Error as RpcError, Params};
+use casper_json_rpc::{ConfigLimit, Error as RpcError, Params, RequestHandlersBuilder};
 use casper_types::{BlockIdentifier, evm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,8 @@ use super::{
     super::{NodeClient, RpcWithParams},
     config::read_evm_config,
     eth_u256::EthU256,
-    projection::project_block,
+    projected_block_cache::{ProjectedBlockCache, register_with_block_cache},
+    projection::{evm_hash_to_block_hash, project_block, project_block_cached},
     transaction_response::BlockTransactions,
     types::{BlockNumberParam, BlockTag, EthAddress, HexData, parse_positional_params},
 };
@@ -96,14 +97,57 @@ impl DocExample for Option<BlockResponse> {
 /// `eth_getBlockByNumber`.
 pub struct GetBlockByNumber;
 
+impl GetBlockByNumber {
+    pub(crate) fn register_as_handler(
+        node_client: Arc<dyn NodeClient>,
+        block_cache: Arc<ProjectedBlockCache>,
+        handlers_builder: &mut RequestHandlersBuilder,
+        limit: ConfigLimit,
+    ) {
+        register_with_block_cache::<Self, _, _>(
+            node_client,
+            block_cache,
+            Self::handle,
+            handlers_builder,
+            limit,
+        );
+    }
+
+    pub(super) async fn handle(
+        node_client: Arc<dyn NodeClient>,
+        block_cache: Arc<ProjectedBlockCache>,
+        params: GetBlockByNumberParams,
+    ) -> Result<Option<BlockResponse>, RpcError> {
+        get_block(
+            node_client,
+            &block_cache,
+            params.identifier()?,
+            params.full_transactions(),
+        )
+        .await
+    }
+}
+
 pub(super) async fn get_block(
     node_client: Arc<dyn NodeClient>,
+    block_cache: &ProjectedBlockCache,
     identifier: Option<BlockIdentifier>,
     full_transactions: bool,
 ) -> Result<Option<BlockResponse>, RpcError> {
     let evm_config = read_evm_config(node_client.as_ref()).await?;
-    let Some(block) = project_block(node_client, identifier, full_transactions).await? else {
-        return Ok(None);
+    let block = if full_transactions {
+        // Full transaction bodies aren't cached, so this always fetches every transaction. The
+        // receipts come out the same, so cache them for the receipt lookups that often follow.
+        let Some(block) = project_block(node_client, identifier, true).await? else {
+            return Ok(None);
+        };
+        block_cache.insert(evm_hash_to_block_hash(block.hash), block.hashes_only());
+        block
+    } else {
+        let Some(block) = project_block_cached(node_client, block_cache, identifier).await? else {
+            return Ok(None);
+        };
+        Arc::unwrap_or_clone(block)
     };
     Ok(Some(BlockResponse {
         number: block.number,
@@ -145,10 +189,10 @@ impl RpcWithParams for GetBlockByNumber {
         node_client: Arc<dyn NodeClient>,
         params: GetBlockByNumberParams,
     ) -> Result<Option<BlockResponse>, RpcError> {
-        get_block(
+        Self::handle(
             node_client,
-            params.identifier()?,
-            params.full_transactions(),
+            Arc::new(ProjectedBlockCache::disabled()),
+            params,
         )
         .await
     }

@@ -1,7 +1,7 @@
 use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
-use casper_json_rpc::{Error as RpcError, Params};
+use casper_json_rpc::{ConfigLimit, Error as RpcError, Params, RequestHandlersBuilder};
 use casper_types::BlockIdentifier;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,8 @@ use super::{
     super::{NodeClient, RpcWithParams},
     config::read_evm_config,
     eth_u256::EthU256,
-    projection::project_block,
+    projected_block_cache::{ProjectedBlockCache, register_with_block_cache},
+    projection::project_block_cached,
     types::{BlockNumberParam, BlockTag, internal_error, invalid_params, parse_positional_params},
 };
 use crate::rpcs::docs::DocExample;
@@ -80,18 +81,25 @@ impl DocExample for FeeHistoryResult {
 /// `eth_feeHistory`.
 pub struct FeeHistory;
 
-#[async_trait]
-impl RpcWithParams for FeeHistory {
-    const METHOD: &'static str = "eth_feeHistory";
-    type RequestParams = FeeHistoryParams;
-    type ResponseResult = FeeHistoryResult;
-
-    fn try_parse_params(maybe_params: Option<Params>) -> Result<Self::RequestParams, RpcError> {
-        parse_positional_params::<PositionalParams>(maybe_params).map(Into::into)
+impl FeeHistory {
+    pub(crate) fn register_as_handler(
+        node_client: Arc<dyn NodeClient>,
+        block_cache: Arc<ProjectedBlockCache>,
+        handlers_builder: &mut RequestHandlersBuilder,
+        limit: ConfigLimit,
+    ) {
+        register_with_block_cache::<Self, _, _>(
+            node_client,
+            block_cache,
+            Self::handle,
+            handlers_builder,
+            limit,
+        );
     }
 
-    async fn do_handle_request(
+    pub(super) async fn handle(
         node_client: Arc<dyn NodeClient>,
+        block_cache: Arc<ProjectedBlockCache>,
         params: FeeHistoryParams,
     ) -> Result<FeeHistoryResult, RpcError> {
         let block_count = validate_block_count(params.block_count)?;
@@ -112,10 +120,10 @@ impl RpcWithParams for FeeHistory {
 
         let mut gas_used_ratio = Vec::with_capacity(history_len_usize);
         for height in oldest_height..=newest_height {
-            let block = project_block(
+            let block = project_block_cached(
                 node_client.clone(),
+                &block_cache,
                 Some(BlockIdentifier::Height(height)),
-                false,
             )
             .await?
             .ok_or_else(|| invalid_params(format!("fee history block {height} was not found")))?;
@@ -142,6 +150,29 @@ impl RpcWithParams for FeeHistory {
             gas_used_ratio,
             reward,
         })
+    }
+}
+
+#[async_trait]
+impl RpcWithParams for FeeHistory {
+    const METHOD: &'static str = "eth_feeHistory";
+    type RequestParams = FeeHistoryParams;
+    type ResponseResult = FeeHistoryResult;
+
+    fn try_parse_params(maybe_params: Option<Params>) -> Result<Self::RequestParams, RpcError> {
+        parse_positional_params::<PositionalParams>(maybe_params).map(Into::into)
+    }
+
+    async fn do_handle_request(
+        node_client: Arc<dyn NodeClient>,
+        params: FeeHistoryParams,
+    ) -> Result<FeeHistoryResult, RpcError> {
+        Self::handle(
+            node_client,
+            Arc::new(ProjectedBlockCache::disabled()),
+            params,
+        )
+        .await
     }
 }
 

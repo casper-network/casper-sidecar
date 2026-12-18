@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{mem::size_of, sync::Arc};
 
 use alloy_consensus::{
     Eip658Value, Receipt as AlloyReceipt, ReceiptEnvelope, ReceiptWithBloom, TxType,
@@ -9,8 +9,8 @@ use alloy_primitives::{
 };
 use casper_json_rpc::Error as RpcError;
 use casper_types::{
-    BlockHash, BlockIdentifier, Digest, EvmTransactionHash, Transaction, TransactionHash, evm,
-    execution::ExecutionResult,
+    Block, BlockHash, BlockIdentifier, Digest, EvmTransactionHash, Transaction, TransactionHash,
+    evm, execution::ExecutionResult,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     super::NodeClient,
     eth_u256::EthU256,
+    projected_block_cache::ProjectedBlockCache,
     transaction_response::{BlockTransactions, TransactionLocation, project_transaction},
     types::{EthAddress, HexData, block_hash_to_evm_hash, internal_error},
 };
@@ -78,6 +79,57 @@ impl ProjectedBlock {
             .iter()
             .find(|receipt| receipt.transaction_hash == transaction_hash)
     }
+
+    /// This projection with its transactions listed by hash only.
+    pub(crate) fn hashes_only(&self) -> ProjectedBlock {
+        ProjectedBlock {
+            number: self.number,
+            hash: self.hash,
+            parent_hash: self.parent_hash,
+            parent_beacon_block_root: self.parent_beacon_block_root,
+            miner: self.miner,
+            transactions_root: self.transactions_root,
+            state_root: self.state_root,
+            receipts_root: self.receipts_root,
+            logs_bloom: self.logs_bloom.clone(),
+            gas_used: self.gas_used,
+            timestamp: self.timestamp,
+            transactions: BlockTransactions::Hashes(
+                self.receipts
+                    .iter()
+                    .map(|receipt| receipt.transaction_hash)
+                    .collect(),
+            ),
+            receipts: self.receipts.clone(),
+        }
+    }
+
+    /// Approximate memory held by this projection's hashes-only form, used to bound caches.
+    pub(crate) fn estimated_size(&self) -> usize {
+        size_of::<Self>()
+            + self.logs_bloom.len()
+            + self
+                .receipts
+                .iter()
+                .map(|receipt| size_of::<evm::Hash>() + receipt.estimated_size())
+                .sum::<usize>()
+    }
+}
+
+impl ProjectedReceipt {
+    fn estimated_size(&self) -> usize {
+        size_of::<Self>()
+            + self.logs_bloom.len()
+            + self
+                .logs
+                .iter()
+                .map(|log| {
+                    size_of::<LogResponse>()
+                        + log.topics.len() * size_of::<evm::Topic>()
+                        + log.data.len()
+                })
+                .sum::<usize>()
+    }
 }
 
 /// Returns the EVM transaction hashes of the block identified by `identifier`, in
@@ -121,10 +173,19 @@ pub(crate) async fn block_exists(
         .is_some())
 }
 
+/// Returns the receipt of the EVM transaction `hash` and the hash of its block, or `None` until the
+/// transaction is executed. A transaction in a block `block_cache` holds needs no node request;
+/// otherwise its block is projected once and cached for the block's other receipts.
 pub(crate) async fn project_transaction_receipt(
     node_client: Arc<dyn NodeClient>,
+    block_cache: &ProjectedBlockCache,
     hash: evm::Hash,
 ) -> Result<Option<(evm::Hash, ProjectedReceipt)>, RpcError> {
+    if let Some(block) = block_cache.get_by_transaction(hash)
+        && let Some(receipt) = block.receipt(hash)
+    {
+        return Ok(Some((block.hash, receipt.clone())));
+    }
     let transaction_hash = TransactionHash::from(EvmTransactionHash::from_raw(hash.value()));
     let Some(transaction_with_info) = node_client
         .read_transaction_with_execution_info(transaction_hash, true)
@@ -153,10 +214,10 @@ pub(crate) async fn project_transaction_receipt(
         ));
     }
 
-    let Some(block) = project_block(
+    let Some(block) = project_block_cached(
         node_client,
+        block_cache,
         Some(BlockIdentifier::Hash(execution_info.block_hash)),
-        false,
     )
     .await?
     else {
@@ -239,6 +300,8 @@ pub(crate) async fn project_block_logs(
     Ok(Some(logs))
 }
 
+/// Projects the block identified by `identifier`, fetching each of its EVM transactions from the
+/// node. Prefer [`project_block_cached`] unless full transaction bodies are needed.
 pub(crate) async fn project_block(
     node_client: Arc<dyn NodeClient>,
     identifier: Option<BlockIdentifier>,
@@ -251,7 +314,69 @@ pub(crate) async fn project_block(
     else {
         return Ok(None);
     };
+    project_stored_block(
+        node_client.as_ref(),
+        block_with_signatures.block(),
+        full_transactions,
+    )
+    .await
+    .map(Some)
+}
+
+/// Returns the hashes-only projection of the block identified by `identifier`, from
+/// `block_cache` if it holds the block, or else projected and cached.
+///
+/// A block named by hash needs no node request when cached. A height or tag is first resolved by
+/// reading the block from the node, so it always reflects the node's current view.
+pub(crate) async fn project_block_cached(
+    node_client: Arc<dyn NodeClient>,
+    block_cache: &ProjectedBlockCache,
+    identifier: Option<BlockIdentifier>,
+) -> Result<Option<Arc<ProjectedBlock>>, RpcError> {
+    if let Some(BlockIdentifier::Hash(block_hash)) = identifier {
+        return block_cache
+            .get_or_project(block_hash, || async {
+                let Some(block_with_signatures) = node_client
+                    .read_block_with_signatures(identifier)
+                    .await
+                    .map_err(internal_error)?
+                else {
+                    return Ok(None);
+                };
+                let block = block_with_signatures.block();
+                if *block.hash() != block_hash {
+                    return Err(internal_error(
+                        "node returned a different block than the requested hash",
+                    ));
+                }
+                project_stored_block(node_client.as_ref(), block, false)
+                    .await
+                    .map(Some)
+            })
+            .await;
+    }
+    let Some(block_with_signatures) = node_client
+        .read_block_with_signatures(identifier)
+        .await
+        .map_err(internal_error)?
+    else {
+        return Ok(None);
+    };
     let block = block_with_signatures.block();
+    block_cache
+        .get_or_project(*block.hash(), || async {
+            project_stored_block(node_client.as_ref(), block, false)
+                .await
+                .map(Some)
+        })
+        .await
+}
+
+async fn project_stored_block(
+    node_client: &dyn NodeClient,
+    block: &Block,
+    full_transactions: bool,
+) -> Result<ProjectedBlock, RpcError> {
     let block_hash = block_hash_to_evm_hash(block.hash());
     let block_number = block.height();
     let block_hashes = block
@@ -396,7 +521,7 @@ pub(crate) async fn project_block(
         None => BlockTransactions::Hashes(transaction_hashes),
     };
 
-    Ok(Some(ProjectedBlock {
+    Ok(ProjectedBlock {
         number: EthU256::from(block_number),
         hash: block_hash,
         parent_hash: block_hash_to_evm_hash(block.parent_hash()),
@@ -412,7 +537,7 @@ pub(crate) async fn project_block(
         timestamp: EthU256::from(block.timestamp().millis() / 1_000),
         transactions,
         receipts,
-    }))
+    })
 }
 
 fn receipt_envelope(
