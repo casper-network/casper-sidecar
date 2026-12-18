@@ -1,7 +1,7 @@
 use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
-use casper_json_rpc::{Error as RpcError, Params};
+use casper_json_rpc::{ConfigLimit, Error as RpcError, Params, RequestHandlersBuilder};
 use casper_types::evm;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     super::{NodeClient, RpcWithParams},
     eth_u256::EthU256,
+    projected_block_cache::{ProjectedBlockCache, register_with_block_cache},
     projection::{LogResponse, ProjectedReceipt, project_transaction_receipt},
     types::{EthAddress, HexData, parse_positional_params},
 };
@@ -90,6 +91,38 @@ impl From<ProjectedReceipt> for TransactionReceiptResponse {
 /// `eth_getTransactionReceipt`.
 pub struct GetTransactionReceipt;
 
+impl GetTransactionReceipt {
+    pub(crate) fn register_as_handler(
+        node_client: Arc<dyn NodeClient>,
+        block_cache: Arc<ProjectedBlockCache>,
+        handlers_builder: &mut RequestHandlersBuilder,
+        limit: ConfigLimit,
+    ) {
+        register_with_block_cache::<Self, _, _>(
+            node_client,
+            block_cache,
+            Self::handle,
+            handlers_builder,
+            limit,
+        );
+    }
+
+    pub(super) async fn handle(
+        node_client: Arc<dyn NodeClient>,
+        block_cache: Arc<ProjectedBlockCache>,
+        params: GetTransactionReceiptParams,
+    ) -> Result<Option<TransactionReceiptResponse>, RpcError> {
+        let Some((_block_hash, receipt)) =
+            project_transaction_receipt(node_client, &block_cache, params.transaction_hash())
+                .await?
+        else {
+            return Ok(None);
+        };
+
+        Ok(Some(TransactionReceiptResponse::from(receipt)))
+    }
+}
+
 #[async_trait]
 impl RpcWithParams for GetTransactionReceipt {
     const METHOD: &'static str = "eth_getTransactionReceipt";
@@ -105,13 +138,12 @@ impl RpcWithParams for GetTransactionReceipt {
         node_client: Arc<dyn NodeClient>,
         params: GetTransactionReceiptParams,
     ) -> Result<Option<TransactionReceiptResponse>, RpcError> {
-        let Some((_block_hash, receipt)) =
-            project_transaction_receipt(node_client, params.transaction_hash()).await?
-        else {
-            return Ok(None);
-        };
-
-        Ok(Some(TransactionReceiptResponse::from(receipt)))
+        Self::handle(
+            node_client,
+            Arc::new(ProjectedBlockCache::disabled()),
+            params,
+        )
+        .await
     }
 }
 

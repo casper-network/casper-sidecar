@@ -97,6 +97,10 @@ impl HexData {
     pub(super) fn into_bytes(self) -> Vec<u8> {
         self.0
     }
+
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
 }
 
 impl From<Vec<u8>> for HexData {

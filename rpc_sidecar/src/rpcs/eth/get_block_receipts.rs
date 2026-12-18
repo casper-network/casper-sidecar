@@ -1,14 +1,15 @@
 use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
-use casper_json_rpc::{Error as RpcError, Params};
+use casper_json_rpc::{ConfigLimit, Error as RpcError, Params, RequestHandlersBuilder};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
     super::{NodeClient, RpcWithParams},
     get_transaction_receipt::TransactionReceiptResponse,
-    projection::project_block,
+    projected_block_cache::{ProjectedBlockCache, register_with_block_cache},
+    projection::project_block_cached,
     types::{BlockNumberParam, BlockTag, PendingPolicy, StateBlockParam, parse_positional_params},
 };
 use crate::rpcs::{ErrorCode, docs::DocExample};
@@ -46,6 +47,50 @@ impl DocExample for Option<Vec<TransactionReceiptResponse>> {
 /// if no such block is known.
 pub struct GetBlockReceipts;
 
+impl GetBlockReceipts {
+    pub(crate) fn register_as_handler(
+        node_client: Arc<dyn NodeClient>,
+        block_cache: Arc<ProjectedBlockCache>,
+        handlers_builder: &mut RequestHandlersBuilder,
+        limit: ConfigLimit,
+    ) {
+        register_with_block_cache::<Self, _, _>(
+            node_client,
+            block_cache,
+            Self::handle,
+            handlers_builder,
+            limit,
+        );
+    }
+
+    pub(super) async fn handle(
+        node_client: Arc<dyn NodeClient>,
+        block_cache: Arc<ProjectedBlockCache>,
+        params: GetBlockReceiptsParams,
+    ) -> Result<Option<Vec<TransactionReceiptResponse>>, RpcError> {
+        let identifier = match params
+            .block
+            .resolve_block_identifier(node_client.as_ref(), PendingPolicy::Latest)
+            .await
+        {
+            Ok(identifier) => identifier,
+            Err(error) if error.code() == ErrorCode::NoSuchBlock as i64 => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(block) = project_block_cached(node_client, &block_cache, identifier).await? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            block
+                .receipts
+                .iter()
+                .cloned()
+                .map(TransactionReceiptResponse::from)
+                .collect(),
+        ))
+    }
+}
+
 #[async_trait]
 impl RpcWithParams for GetBlockReceipts {
     const METHOD: &'static str = "eth_getBlockReceipts";
@@ -61,25 +106,12 @@ impl RpcWithParams for GetBlockReceipts {
         node_client: Arc<dyn NodeClient>,
         params: GetBlockReceiptsParams,
     ) -> Result<Option<Vec<TransactionReceiptResponse>>, RpcError> {
-        let identifier = match params
-            .block
-            .resolve_block_identifier(node_client.as_ref(), PendingPolicy::Latest)
-            .await
-        {
-            Ok(identifier) => identifier,
-            Err(error) if error.code() == ErrorCode::NoSuchBlock as i64 => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let Some(block) = project_block(node_client, identifier, false).await? else {
-            return Ok(None);
-        };
-        Ok(Some(
-            block
-                .receipts
-                .into_iter()
-                .map(TransactionReceiptResponse::from)
-                .collect(),
-        ))
+        Self::handle(
+            node_client,
+            Arc::new(ProjectedBlockCache::disabled()),
+            params,
+        )
+        .await
     }
 }
 

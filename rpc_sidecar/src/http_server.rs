@@ -40,8 +40,9 @@ use super::rpcs::{
         GetUncleCountByBlockHash as EthGetUncleCountByBlockHash,
         GetUncleCountByBlockNumber as EthGetUncleCountByBlockNumber,
         MaxPriorityFeePerGas as EthMaxPriorityFeePerGas, NetVersion as EthNetVersion,
-        NewFilter as EthNewFilter, SUBSCRIBE_METHOD, SendRawTransaction as EthSendRawTransaction,
-        Syncing as EthSyncing, UNSUBSCRIBE_METHOD, UninstallFilter as EthUninstallFilter,
+        NewFilter as EthNewFilter, ProjectedBlockCache, SUBSCRIBE_METHOD,
+        SendRawTransaction as EthSendRawTransaction, Syncing as EthSyncing, UNSUBSCRIBE_METHOD,
+        UninstallFilter as EthUninstallFilter,
     },
     info::{GetChainspec, GetDeploy, GetValidatorChanges},
     state::{
@@ -81,6 +82,7 @@ pub async fn run(
 ) {
     let mut handlers = RequestHandlersBuilder::new();
     let eth_filter_state = Arc::new(EthFilterState::new());
+    let eth_block_cache = Arc::new(ProjectedBlockCache::new());
 
     macro_rules! register_with_context {
         ($rpc:ident, $($context:expr),+ $(,)?) => {{
@@ -128,12 +130,12 @@ pub async fn run(
     register!(EthNetVersion);
     register!(EthGasPrice);
     register!(EthMaxPriorityFeePerGas);
-    register!(EthFeeHistory);
+    register_with_context!(EthFeeHistory, node.clone(), eth_block_cache.clone());
     register!(EthBlockNumber);
     register_with_context!(EthSyncing, node_state_cache.clone(), node.clone());
-    register!(EthGetBlockByHash);
-    register!(EthGetBlockByNumber);
-    register!(EthGetBlockReceipts);
+    register_with_context!(EthGetBlockByHash, node.clone(), eth_block_cache.clone());
+    register_with_context!(EthGetBlockByNumber, node.clone(), eth_block_cache.clone());
+    register_with_context!(EthGetBlockReceipts, node.clone(), eth_block_cache.clone());
     register!(EthGetBlockTransactionCountByHash);
     register!(EthGetBlockTransactionCountByNumber);
     register!(EthGetUncleByBlockHashAndIndex);
@@ -149,7 +151,11 @@ pub async fn run(
     register!(EthGetTransactionByHash);
     register!(EthGetTransactionByBlockHashAndIndex);
     register!(EthGetTransactionByBlockNumberAndIndex);
-    register!(EthGetTransactionReceipt);
+    register_with_context!(
+        EthGetTransactionReceipt,
+        node.clone(),
+        eth_block_cache.clone()
+    );
     register_with_context!(EthGetLogs, node.clone(), max_eth_log_block_range);
     register!(EthCall);
     register!(EthEstimateGas);

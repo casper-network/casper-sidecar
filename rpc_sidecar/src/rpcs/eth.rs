@@ -35,10 +35,15 @@ mod log_filter;
 mod max_priority_fee_per_gas;
 mod net_version;
 mod new_filter;
+mod projected_block_cache;
 mod projection;
+#[cfg(test)]
+mod request_counts;
 mod send_raw_transaction;
 mod subscriptions;
 pub(crate) mod syncing;
+#[cfg(test)]
+mod test_chain;
 mod transaction_response;
 mod types;
 mod uninstall_filter;
@@ -77,6 +82,7 @@ pub use log_filter::EthFilterState;
 pub use max_priority_fee_per_gas::MaxPriorityFeePerGas;
 pub use net_version::NetVersion;
 pub use new_filter::NewFilter;
+pub use projected_block_cache::ProjectedBlockCache;
 pub use send_raw_transaction::SendRawTransaction;
 pub(crate) use subscriptions::{
     SUBSCRIBE_METHOD, UNSUBSCRIBE_METHOD, WebSocketOriginPolicy, websocket_route,
